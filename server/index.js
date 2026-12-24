@@ -2,14 +2,38 @@ import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {db} from './db.js';
 
+const WEEKDAYS = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
+
 const send = (response, status, body) => {
   response.writeHead(status, {'content-type': 'application/json; charset=utf-8'});
   response.end(JSON.stringify(body));
 };
 
+const getLocalTodayIso = () => {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 const addDays = (isoDate, days) => {
   const [year, month, day] = isoDate.split('-').map(Number);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+};
+
+const formatVietnameseDate = (isoDate) => {
+  const [year, month, day] = isoDate.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  const weekday = WEEKDAYS[date.getDay()];
+  return `${weekday}, ${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}`;
+};
+
+const isValidIsoDate = (isoDate) => {
+  if (typeof isoDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return false;
+  const [year, month, day] = isoDate.split('-').map(Number);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.toISOString().slice(0, 10) === isoDate;
 };
 
 const readJson = async (request) => {
@@ -45,38 +69,94 @@ createServer(async (request, response) => {
     } catch {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
-    const {roomId, owner, title, date, startTime, endTime, repeatWeeks = 1} = body || {};
-    if (!roomId || !owner || !title || !date || !startTime || !endTime || endTime <= startTime) {
+    const {
+      roomId,
+      owner,
+      title,
+      date,
+      startTime,
+      endTime,
+      repeatWeeks = 1,
+      skipConflicts = false,
+    } = body || {};
+    const cleanOwner = typeof owner === 'string' ? owner.trim() : '';
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    if (!roomId || !cleanOwner || !cleanTitle || !isValidIsoDate(date) || !startTime || !endTime || endTime <= startTime) {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
+    if (date < getLocalTodayIso()) {
+      return send(response, 400, {error: 'Không thể đặt lịch cho ngày đã qua'});
+    }
     const weeks = Number(repeatWeeks);
-    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) {
-      return send(response, 400, {error: 'Số tuần lặp phải từ 2 đến 52'});
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 12) {
+      return send(response, 400, {error: 'Số tuần phải là số nguyên từ 1 đến 12 (1 là không lặp)'});
     }
     const dates = Array.from({length: weeks}, (_, index) => addDays(date, index * 7));
-    const findClash = db.prepare('SELECT id FROM bookings WHERE room_id = ? AND date = ? AND cancelled_at IS NULL AND start_time < ? AND end_time > ?');
-    const busy = dates.filter((day) => findClash.get(roomId, day, endTime, startTime));
-    if (busy.length > 0) {
-      const list = busy.map((day) => day.split('-').reverse().join('/')).join(', ');
-      return send(response, 409, {error: `Phòng đã có người đặt trong giờ này (${list})`});
+    const findClash = db.prepare(
+      'SELECT id FROM bookings WHERE room_id = ? AND date = ? AND cancelled_at IS NULL AND start_time < ? AND end_time > ?',
+    );
+    const conflicts = [];
+    const availableDates = [];
+    for (const day of dates) {
+      if (findClash.get(roomId, day, endTime, startTime)) {
+        conflicts.push(day);
+      } else {
+        availableDates.push(day);
+      }
     }
-    const seriesId = weeks > 1 ? randomUUID() : null;
-    const addBooking = db.prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, series_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    dates.forEach((day) => addBooking.run(roomId, owner, title, day, startTime, endTime, seriesId));
-    return send(response, 201, {ok: true, createdCount: dates.length});
+
+    if (conflicts.length > 0) {
+      const conflictLabels = conflicts.map(formatVietnameseDate);
+      const allConflicted = availableDates.length === 0;
+      if (!skipConflicts || allConflicted) {
+        const error = allConflicted
+          ? `Tất cả các tuần đều đã có người đặt (${conflictLabels.join('; ')})`
+          : `Phòng đã có người đặt vào các ngày: ${conflictLabels.join('; ')}`;
+        return send(response, 409, {
+          error,
+          conflicts,
+          conflictLabels,
+          availableDates,
+          allConflicted,
+        });
+      }
+    }
+
+    const targetDates = conflicts.length > 0 ? availableDates : dates;
+    const seriesId = targetDates.length >= 2 ? randomUUID() : null;
+    const addBooking = db.prepare(
+      'INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, series_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    db.exec('BEGIN');
+    try {
+      for (const day of targetDates) {
+        addBooking.run(roomId, cleanOwner, cleanTitle, day, startTime, endTime, seriesId);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return send(response, 201, {ok: true, createdCount: targetDates.length, seriesId});
   }
   const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
   if (request.method === 'PATCH' && cancelMatch) {
     const id = Number(cancelMatch[1]);
-    const current = db.prepare('SELECT series_id FROM bookings WHERE id = ?').get(id);
-    const wholeSeries = url.searchParams.get('scope') === 'following' && current?.series_id;
-    const result = wholeSeries
+    const current = db
+      .prepare('SELECT id, date, series_id FROM bookings WHERE id = ? AND cancelled_at IS NULL')
+      .get(id);
+    if (!current) {
+      return send(response, 404, {error: 'Không tìm thấy'});
+    }
+    const cancelFollowing = url.searchParams.get('scope') === 'following' && current.series_id;
+    const nowIso = new Date().toISOString();
+    const result = cancelFollowing
       ? db
-          .prepare('UPDATE bookings SET cancelled_at = ? WHERE series_id = ? AND cancelled_at IS NULL')
-          .run(new Date().toISOString(), current.series_id)
+          .prepare('UPDATE bookings SET cancelled_at = ? WHERE series_id = ? AND date >= ? AND cancelled_at IS NULL')
+          .run(nowIso, current.series_id, current.date)
       : db
           .prepare('UPDATE bookings SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL')
-          .run(new Date().toISOString(), id);
+          .run(nowIso, id);
     if (result.changes === 0) {
       return send(response, 404, {error: 'Không tìm thấy'});
     }
@@ -96,10 +176,13 @@ createServer(async (request, response) => {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
     const existing = db
-      .prepare('SELECT id, room_id, owner, title, date FROM bookings WHERE id = ? AND cancelled_at IS NULL')
+      .prepare('SELECT id, room_id, owner, title, date, series_id FROM bookings WHERE id = ? AND cancelled_at IS NULL')
       .get(id);
     if (!existing) {
       return send(response, 404, {error: 'Không tìm thấy'});
+    }
+    if (existing.date < getLocalTodayIso()) {
+      return send(response, 400, {error: 'Không thể đổi giờ buổi đã qua'});
     }
     const clash = db
       .prepare('SELECT id FROM bookings WHERE room_id = ? AND date = ? AND cancelled_at IS NULL AND id != ? AND start_time < ? AND end_time > ?')
@@ -118,8 +201,8 @@ createServer(async (request, response) => {
         return send(response, 404, {error: 'Không tìm thấy'});
       }
       const inserted = db
-        .prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(existing.room_id, existing.owner, existing.title, existing.date, startTime, endTime);
+        .prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, series_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(existing.room_id, existing.owner, existing.title, existing.date, startTime, endTime, existing.series_id);
       newId = Number(inserted.lastInsertRowid);
       db.exec('COMMIT');
     } catch (err) {

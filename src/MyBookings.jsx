@@ -2,6 +2,14 @@ import {useEffect, useState} from 'react';
 
 const WEEKDAYS = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
 
+function getLocalTodayIso() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 function formatDate(isoDate) {
   const [year, month, day] = isoDate.split('-').map(Number);
   const date = new Date(year, month - 1, day);
@@ -12,6 +20,7 @@ function formatDate(isoDate) {
 }
 
 export default function MyBookings({onBookRoom}) {
+  const today = getLocalTodayIso();
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -56,8 +65,15 @@ export default function MyBookings({onBookRoom}) {
         const result = await response.json().catch(() => ({}));
         throw new Error(result.error || 'Không thể hủy lịch');
       }
-      const seriesId = scope === 'following' && bookings.find((item) => item.id === id)?.seriesId;
-      setBookings((prev) => prev.filter((item) => (seriesId ? item.seriesId !== seriesId : item.id !== id)));
+      const target = bookings.find((item) => item.id === id);
+      const shouldCancelFollowing = scope === 'following' && target?.seriesId;
+      setBookings((prev) =>
+        prev.filter((item) =>
+          shouldCancelFollowing
+            ? !(item.seriesId === target.seriesId && item.date >= target.date)
+            : item.id !== id,
+        ),
+      );
       setConfirmingId(null);
     } catch (err) {
       setError(err.message);
@@ -133,6 +149,7 @@ export default function MyBookings({onBookRoom}) {
           {bookings.map((booking) => {
             const isEditing = editingId === booking.id;
             const isConfirming = confirmingId === booking.id;
+            const isPast = booking.date < today;
 
             return (
               <article key={booking.id} className="booking-card">
@@ -178,13 +195,15 @@ export default function MyBookings({onBookRoom}) {
                     ) : (
                       !isEditing && (
                         <>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            onClick={() => startEditing(booking)}
-                          >
-                            Đổi giờ
-                          </button>
+                          {!isPast && (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => startEditing(booking)}
+                            >
+                              Đổi giờ
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn-secondary"
