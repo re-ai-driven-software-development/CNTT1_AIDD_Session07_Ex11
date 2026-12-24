@@ -260,3 +260,43 @@ select {
 .room-book-btn {
   width: 100%;
 }
+
+.form-message {
+  margin: 12px 0 0;
+  font-weight: 500;
+}
+
+.conflict-box {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.conflict-title {
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.conflict-list {
+  margin: 0 0 12px;
+  padding-left: 20px;
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+form .conflict-actions .btn-secondary {
+  background: #ffffff;
+  color: var(--text);
+  border-color: var(--border);
+}
+
+form .conflict-actions .btn-secondary:hover {
+  background: #f0f2f5;
+  border-color: var(--border);
+}
